@@ -1,11 +1,12 @@
 """History API — list, search, star, delete and clear transcript history."""
 
+import asyncio
 import sqlite3
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from app.transcripts import search
+from app.transcripts import recordings, search
 from app.transcripts.history import (
     CURSOR_TS_MAX,
     CURSOR_TS_MIN,
@@ -14,8 +15,6 @@ from app.transcripts.history import (
     HistoryCursor,
     HistoryFilter,
     HistoryPage,
-    clear_all,
-    delete_entry,
     get_page,
     set_starred,
 )
@@ -137,7 +136,7 @@ async def star_entry(entry_id: str, body: StarRequest):
 @router.delete("/{entry_id}", response_model=DeleteResult)
 async def remove_entry(entry_id: str):
     with store_busy_as_503():
-        if not delete_entry(entry_id):
+        if not await asyncio.to_thread(recordings.delete_entry, entry_id):
             raise HTTPException(status_code=404, detail="Entry not found")
     return DeleteResult(deleted=True)
 
@@ -145,5 +144,5 @@ async def remove_entry(entry_id: str):
 @router.delete("", response_model=ClearResult)
 async def clear_history():
     with store_busy_as_503():
-        count = clear_all()
+        count = await asyncio.to_thread(recordings.clear_history)
     return ClearResult(deleted=count)

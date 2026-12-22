@@ -16,7 +16,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 ADD_COLUMN_FROM_VERSION = 5
 UNKNOWN_TS = 0
 STORED_TS_MAX = 253402300799000
@@ -24,6 +24,7 @@ STORED_TS_MAX = 253402300799000
 ENTRY_SOURCES = ("dictation", "file", "meeting")
 DEFAULT_SOURCE = "dictation"
 SOURCE_NAME_MAX = 200
+MEETING_SIDES = ("you", "others")
 
 ENTRY_COLUMNS = (
     "id",
@@ -206,13 +207,28 @@ END;
 """
 
 
+_SIDES_SQL = ", ".join(f"'{side}'" for side in MEETING_SIDES)
+
+_DDL_V7 = f"""
+CREATE TABLE IF NOT EXISTS meeting_turns (
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  side TEXT NOT NULL CHECK (side IN ({_SIDES_SQL})),
+  start_seconds REAL NOT NULL,
+  end_seconds REAL NOT NULL,
+  text TEXT NOT NULL,
+  PRIMARY KEY (entry_id, position)
+) WITHOUT ROWID;
+"""
+
+
 def _init_schema(conn: sqlite3.Connection) -> None:
     """Version-aware migrator. Run on every connection open (ADR 053).
 
-    Below v5, and on a fresh database: ``_rebuild_entries_locked``, the v3 DDL, then
-    ``user_version`` LAST. At v5: a backup copy, then ``_add_v6_columns_locked``. At
-    v5 and above: the idempotent DDL, rebuilding FTS; an open that starts at v6 or
-    later removes the backup.
+    Below v5, and on a fresh database: ``_rebuild_entries_locked``, the rest of the DDL,
+    then ``user_version`` LAST. From v5 to the current version: a backup copy, then what is
+    missing. At v5 and above: the idempotent DDL, rebuilding FTS; an open that starts at the
+    current version removes the backups.
     """
     from app.transcripts import vector_store
 
@@ -222,12 +238,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         if not _rebuild_entries_locked(conn):
             return
         conn.executescript(vector_store._DDL_V3)
+        conn.executescript(_DDL_V7)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     else:
-        if current == ADD_COLUMN_FROM_VERSION:
-            _back_up_store(conn)
-            if not _add_v6_columns_locked(conn):
-                return
+        if current < SCHEMA_VERSION:
+            _back_up_store(conn, current)
+        if current == ADD_COLUMN_FROM_VERSION and not _add_v6_columns_locked(conn):
+            return
+        conn.executescript(_DDL_V7)
         conn.executescript(_REPLACE_TS_INDEX_WITH_TS_ID_INDEX)
         conn.executescript(_DDL_V2)
         entries_rows = conn.execute("SELECT count(*) FROM entries").fetchone()[0]
@@ -248,13 +266,23 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             conn.execute("INSERT INTO entry_fts(entry_fts) VALUES('rebuild')")
 
         conn.executescript(vector_store._DDL_V3)
-        if current > ADD_COLUMN_FROM_VERSION:
-            _remove_store_backup(conn)
+        if current < SCHEMA_VERSION:
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        else:
+            _remove_store_backups(conn)
 
 
-def migration_backup_path(store_file: Path) -> Path:
-    """Where the copy of ``store_file`` taken before the v5 -> v6 change lives."""
-    return store_file.with_name(f"{store_file.stem}.v{ADD_COLUMN_FROM_VERSION}.bak")
+def migration_backup_path(store_file: Path, version: int) -> Path:
+    """Where the copy of ``store_file`` taken before it was changed from ``version`` lives."""
+    return store_file.with_name(f"{store_file.stem}.v{version}.bak")
+
+
+def migration_backup_paths(store_file: Path) -> list[Path]:
+    """Every place a copy taken before a change of ``store_file`` can live."""
+    return [
+        migration_backup_path(store_file, version)
+        for version in range(ADD_COLUMN_FROM_VERSION, SCHEMA_VERSION)
+    ]
 
 
 def _store_file(conn: sqlite3.Connection) -> Path | None:
@@ -262,7 +290,7 @@ def _store_file(conn: sqlite3.Connection) -> Path | None:
     return Path(main) if main else None
 
 
-def _back_up_store(conn: sqlite3.Connection) -> None:
+def _back_up_store(conn: sqlite3.Connection, version: int) -> None:
     """Copy the open store to ``migration_backup_path`` through SQLite's backup API.
 
     An in-memory store has nothing to copy. A failed copy is logged and removed,
@@ -271,7 +299,7 @@ def _back_up_store(conn: sqlite3.Connection) -> None:
     store = _store_file(conn)
     if store is None:
         return
-    backup = migration_backup_path(store)
+    backup = migration_backup_path(store, version)
     try:
         backup.unlink(missing_ok=True)
         target = sqlite3.connect(backup)
@@ -284,14 +312,15 @@ def _back_up_store(conn: sqlite3.Connection) -> None:
         backup.unlink(missing_ok=True)
 
 
-def _remove_store_backup(conn: sqlite3.Connection) -> None:
+def _remove_store_backups(conn: sqlite3.Connection) -> None:
     store = _store_file(conn)
     if store is None:
         return
-    try:
-        migration_backup_path(store).unlink(missing_ok=True)
-    except OSError as e:
-        log.warning("Could not remove the pre-migration history copy: %s", e)
+    for backup in migration_backup_paths(store):
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("Could not remove the pre-migration history copy: %s", e)
 
 
 def _add_v6_columns_locked(conn: sqlite3.Connection) -> bool:

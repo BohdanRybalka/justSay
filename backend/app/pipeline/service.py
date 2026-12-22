@@ -34,7 +34,12 @@ from app.pipeline.chunking import (
 from app.pipeline.cleanup import clean_dictation
 from app.pipeline.dictation import transcribe_dictation
 from app.pipeline.invented_phrases import SHORTEST_WORD_SECONDS, without_invented_phrases
-from app.pipeline.meeting_text import has_two_tracks, spoken_word_count, transcribe_meeting
+from app.pipeline.meeting_text import (
+    MeetingTranscript,
+    has_two_tracks,
+    spoken_word_count,
+    transcribe_meeting,
+)
 from app.pipeline.utils import detect_duration
 from app.stt.base import SINGLE_ATTEMPT
 from app.stt.config import stt_settings
@@ -306,6 +311,7 @@ async def process_audio(
             word_count=word_count,
             source=source,
             source_name=source_name,
+            turns=result.turns if isinstance(result, MeetingTranscript) else (),
         )
         entry_id = entry.id
         if observer is not None:

@@ -280,17 +280,18 @@ def test_operational_error_mapped_to_503(isolated_storage, tmp_path):
 
 
 
-def test_schema_version_is_v6(isolated_storage, tmp_path):
+def test_schema_version_is_v7(isolated_storage, tmp_path):
     """Bumped to 3 by Phase 3 (sqlite-vec), then to 4 by spec 146, which rebuilt
     ``entries`` behind a constraint that refuses a row with no id or a
     non-integer ``ts``, then to 5 by spec 152, which rebuilt it again without
     the ``style`` column the removed Normal / AI Prompt switch wrote, then to 6
-    by JS-231, which added ``source``, ``source_name`` and ``starred``."""
+    by JS-231, which added ``source``, ``source_name`` and ``starred``, then to 7,
+    which added ``meeting_turns``."""
     target = tmp_path / "target"
     history.bootstrap(target)
     with history._lock:
         conn = history._ensure_conn_locked()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
 
 
 def test_fts_table_and_triggers_exist(isolated_storage, tmp_path):

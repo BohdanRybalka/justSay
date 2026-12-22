@@ -160,6 +160,14 @@ async def lifespan(app: FastAPI):
             leftover_dictations(settings.audio.temp_dir)
         ),
     )
+    from app.transcripts import recordings
+    unfinished = _run_optional_step(
+        "startup",
+        "finding recordings the last run did not compress",
+        recordings.unfinished_entries,
+    )
+    if unfinished:
+        app.state.jobs.finish_recordings(unfinished)
     from app.audio.meeting_recovery import interrupted_meetings, rebuild_interrupted_meetings
     interrupted = _run_optional_step(
         "startup",
