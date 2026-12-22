@@ -285,8 +285,8 @@ def test_schema_version_is_v7(isolated_storage, tmp_path):
     ``entries`` behind a constraint that refuses a row with no id or a
     non-integer ``ts``, then to 5 by spec 152, which rebuilt it again without
     the ``style`` column the removed Normal / AI Prompt switch wrote, then to 6
-    by JS-231, which added ``source``, ``source_name`` and ``starred``, then to 7
-    by JS-329, which added ``meeting_turns``."""
+    by JS-231, which added ``source``, ``source_name`` and ``starred``, then to 7,
+    which added ``meeting_turns``."""
     target = tmp_path / "target"
     history.bootstrap(target)
     with history._lock:

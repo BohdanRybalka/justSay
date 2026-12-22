@@ -62,6 +62,10 @@ def _opus_names(*entry_ids: str) -> list[str]:
     return sorted(f"{e}_{side}.opus" for e in entry_ids for side in ("you", "others"))
 
 
+def _open_side(entry_id: str) -> str:
+    return f"{entry_id}_others.opus"
+
+
 def _loudness_by_second(path: Path) -> list[float]:
     with av.open(str(path)) as container:
         rate = container.streams.audio[0].rate
@@ -157,18 +161,117 @@ def test_deleting_an_entry_deletes_its_recording_and_no_other(store, tmp_path):
         assert _names(store) == ["my notes.txt"]
 
 
-def test_a_recording_that_cannot_be_deleted_keeps_its_entry(store, tmp_path, monkeypatch):
-    entry_id = _kept(tmp_path)
+def _refusing(real, *names: str):
+    """``os.replace`` that refuses to rename the files called ``names``, as an open file does."""
+
+    def replace(source, target):
+        if Path(source).name in names:
+            raise PermissionError("in use")
+        return real(source, target)
+
+    return replace
+
+
+def test_one_file_in_use_refuses_the_whole_delete(store, tmp_path, monkeypatch):
+    entry_id, other = _kept(tmp_path), _kept(tmp_path)
     with TestClient(fastapi_app) as client:
         history.bootstrap(store)
         with monkeypatch.context() as patched:
-            patched.setattr(Path, "unlink", MagicMock(side_effect=PermissionError("in use")))
+            last = _opus_names(entry_id, other)[-1]
+            patched.setattr(
+                recordings.os,
+                "replace",
+                _refusing(recordings.os.replace, last, _open_side(entry_id)),
+            )
             refused = client.delete(f"/history/{entry_id}")
             refused_all = client.delete("/history")
 
     assert (refused.status_code, refused_all.status_code) == (503, 503)
     assert refused.json()["detail"] == recordings.IN_USE_MESSAGE
-    assert history.has_entry(entry_id)
+    assert history.has_entry(entry_id) and history.has_entry(other)
+    assert _names(store) == _opus_names(entry_id, other)
+
+
+def test_a_delete_the_store_refuses_puts_the_recording_back(store, tmp_path, monkeypatch):
+    entry_id = _kept(tmp_path)
+    monkeypatch.setattr(
+        history, "delete_entry", MagicMock(side_effect=sqlite3.OperationalError("locked"))
+    )
+
+    with pytest.raises(sqlite3.OperationalError):
+        recordings.delete_entry(entry_id)
+
+    assert _names(store) == _opus_names(entry_id)
+
+
+def test_the_next_launch_settles_a_delete_cut_short(store, tmp_path):
+    stays, gone = _kept(tmp_path), _kept(tmp_path)
+    for path in list((store / "recordings").iterdir()):
+        path.rename(path.with_name(path.name + ".deleted"))
+    history.delete_entry(gone)
+
+    assert recordings.unfinished_entries() == []
+
+    assert _names(store) == _opus_names(stays)
+
+
+def test_a_wav_that_outlived_its_entry_is_deleted_not_compressed(store, tmp_path):
+    entry_id = _meeting_entry()
+    recordings.take_over(entry_id, _wav(tmp_path))
+    history.delete_entry(entry_id)
+
+    recordings.compress(entry_id, threading.Event())
+
+    assert _names(store) == []
+
+
+def test_deleting_after_the_last_block_still_leaves_nothing(store, tmp_path, monkeypatch):
+    entry_id = _meeting_entry()
+    recordings.take_over(entry_id, _wav(tmp_path))
+    real = recordings.decoded_seconds
+
+    def deleted_meanwhile(path):
+        if history.has_entry(entry_id):
+            recordings.delete_entry(entry_id)
+        return real(path)
+
+    monkeypatch.setattr(recordings, "decoded_seconds", deleted_meanwhile)
+    monkeypatch.setattr(recordings, "discard_scratch_file", _discard_all_but_the_first_wav())
+
+    recordings.compress(entry_id, threading.Event())
+
+    assert not [name for name in _names(store) if name.endswith(".opus")]
+
+
+def _discard_all_but_the_first_wav():
+    """A discard that fails once on the WAV, as when a scanner still holds it."""
+    held = iter([True])
+
+    def discard(path: Path) -> None:
+        if path.suffix == ".wav" and next(held, False):
+            return
+        path.unlink(missing_ok=True)
+
+    return discard
+
+
+@pytest.mark.parametrize("another_disk", [False, True])
+def test_a_recording_that_cannot_arrive_stays_where_it_was(
+    store, tmp_path, monkeypatch, another_disk
+):
+    entry_id, wav = _meeting_entry(), _wav(tmp_path)
+    arriving = f"{entry_id}.wav.part"
+    with monkeypatch.context() as patched:
+        refused = (wav.name,) if another_disk else (wav.name, arriving)
+        patched.setattr(recordings.os, "replace", _refusing(recordings.os.replace, *refused))
+        if another_disk:
+            recordings.take_over(entry_id, wav)
+        else:
+            with pytest.raises(OSError):
+                recordings.take_over(entry_id, wav)
+
+    assert wav.exists() is not another_disk
+    assert _names(store) == ([f"{entry_id}.wav"] if another_disk else [])
 
 
 def test_deleting_during_compression_leaves_nothing(store, tmp_path, monkeypatch):
@@ -262,8 +365,24 @@ def test_merging_a_history_brings_its_recordings_and_turns(tmp_path):
 
     assert outcome is relocation.ConsolidateOutcome.CONSOLIDATED
     assert _names(target) == _opus_names(entry_id)
+    assert _names(source) == []
     history.bootstrap(target)
     assert _turns() == [(entry_id, 0, "you", 0.0, 1.0, "hi")]
+
+
+def test_a_failed_merge_leaves_the_recordings_with_their_history(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    history.bootstrap(source)
+    entry_id = _kept(tmp_path)
+    with history._lock:
+        history._close_conn_locked()
+    monkeypatch.setattr(schema, "_init_schema", MagicMock(side_effect=sqlite3.Error("damaged")))
+
+    outcome, _ = relocation.consolidate_into(source, target)
+
+    assert outcome is relocation.ConsolidateOutcome.FAILED
+    assert _names(source) == _opus_names(entry_id)
+    assert _names(target) == []
 
 
 def _turns() -> list[tuple]:
@@ -341,7 +460,7 @@ async def test_a_recording_that_cannot_be_moved_survives_its_card_and_clear(
     store, tmp_path, monkeypatch
 ):
     wav = _wav(tmp_path)
-    monkeypatch.setattr(recordings.shutil, "move", MagicMock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(recordings, "take_over", MagicMock(side_effect=OSError("disk full")))
 
     queue = await _transcribe_a_meeting(tmp_path, monkeypatch, wav)
     [view] = queue.views()

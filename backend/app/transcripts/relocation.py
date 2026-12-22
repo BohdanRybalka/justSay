@@ -161,15 +161,17 @@ def consolidate_into(source_dir: Path, target_dir: Path) -> tuple[ConsolidateOut
         return ConsolidateOutcome.NOT_NEEDED, None
 
     conn: sqlite3.Connection | None = None
+    copied_recordings: list[Path] = []
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         with recordings.lock:
-            recordings.copy_all(source_dir, target_dir, [])
+            recordings.copy_all(source_dir, target_dir, copied_recordings)
         conn = history._connect(target_path)
         schema._init_schema(conn)
         conn.execute("ATTACH DATABASE ? AS source", (str(source_path),))
         source_columns = {row[1] for row in conn.execute("PRAGMA source.table_info(entries)")}
         if not {"raw_text", "cleaned_text"} & source_columns:
+            recordings.discard(copied_recordings)
             return ConsolidateOutcome.FAILED, "Source database holds no transcripts"
 
         column_list = schema.columns_sql(schema.ENTRY_COLUMNS)
@@ -209,12 +211,15 @@ def consolidate_into(source_dir: Path, target_dir: Path) -> tuple[ConsolidateOut
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
+        recordings.discard(copied_recordings)
         log.exception("History consolidation failed: %s", e)
         return ConsolidateOutcome.FAILED, f"Consolidation failed: {e}"
     finally:
         if conn is not None:
             history._close_quietly(conn)
 
+    with recordings.lock:
+        recordings.remove_all(source_dir)
     try:
         kept = _premigration_path(target_dir)
         source_path.rename(kept)
