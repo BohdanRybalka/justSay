@@ -206,13 +206,47 @@ def test_a_delete_the_store_refuses_puts_the_recording_back(store, tmp_path, mon
 
 def test_the_next_launch_settles_a_delete_cut_short(store, tmp_path):
     stays, gone = _kept(tmp_path), _kept(tmp_path)
-    for path in list((store / "recordings").iterdir()):
-        path.rename(path.with_name(path.name + ".deleted"))
+    _hide_files(store)
     history.delete_entry(gone)
 
     assert recordings.unfinished_entries() == []
 
     assert _names(store) == _opus_names(stays)
+
+
+@pytest.mark.parametrize("move", [relocation.relocate, None], ids=["move", "merge"])
+def test_a_delete_cut_short_before_a_move_still_gives_the_recording_back(
+    store, tmp_path, move
+):
+    entry_id = _kept(tmp_path)
+    _hide_files(store)
+    target = tmp_path / "new"
+
+    if move is not None:
+        move(target)
+    else:
+        with history._lock:
+            history._close_conn_locked()
+        relocation.consolidate_into(store, target)
+        history.bootstrap(target)
+    recordings.unfinished_entries()
+
+    assert history.has_entry(entry_id)
+    assert _names(target) == _opus_names(entry_id)
+
+
+def test_deleting_an_entry_takes_what_an_earlier_delete_left(store, tmp_path):
+    entry_id = _kept(tmp_path)
+    _hide_files(store)
+
+    assert recordings.delete_entry(entry_id) is True
+
+    assert _names(store) == []
+
+
+def _hide_files(history_dir: Path) -> None:
+    for path in list((history_dir / "recordings").iterdir()):
+        path.rename(path.with_name(path.name + ".deleted"))
 
 
 def test_a_wav_that_outlived_its_entry_is_deleted_not_compressed(store, tmp_path):
@@ -377,6 +411,24 @@ def test_a_failed_merge_leaves_the_recordings_with_their_history(tmp_path, monke
     with history._lock:
         history._close_conn_locked()
     monkeypatch.setattr(schema, "_init_schema", MagicMock(side_effect=sqlite3.Error("damaged")))
+
+    outcome, _ = relocation.consolidate_into(source, target)
+
+    assert outcome is relocation.ConsolidateOutcome.FAILED
+    assert _names(source) == _opus_names(entry_id)
+    assert _names(target) == []
+
+
+def test_merging_a_store_without_transcripts_leaves_its_recordings_there(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    history.bootstrap(source)
+    entry_id = _kept(tmp_path)
+    with history._lock:
+        history._close_conn_locked()
+    (source / "history.db").unlink()
+    foreign = sqlite3.connect(source / "history.db")
+    foreign.execute("CREATE TABLE entries (id TEXT)")
+    foreign.close()
 
     outcome, _ = relocation.consolidate_into(source, target)
 

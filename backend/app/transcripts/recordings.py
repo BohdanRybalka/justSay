@@ -178,9 +178,13 @@ def _deleted_files(entry_id: str | None = None) -> Generator[None, None, None]:
     """
     set_aside: dict[Path, Path] = {}
     encoded_now: set[Path] = set()
+    left_before: list[Path] = []
     try:
         for path, name in _files(recordings_dir()):
-            if name["deleted"] or entry_id not in (None, name["entry"]):
+            if entry_id not in (None, name["entry"]):
+                continue
+            if name["deleted"]:
+                left_before.append(path)
                 continue
             if _belongs_to_encoder(path, name):
                 encoded_now.add(_original(path.parent, name["entry"]))
@@ -197,7 +201,7 @@ def _deleted_files(entry_id: str | None = None) -> Generator[None, None, None]:
             _put_back(hidden, path)
         raise
     _abandoned.update(encoded_now)
-    discard(set_aside)
+    discard([*set_aside, *left_before])
 
 
 def _put_back(hidden: Path, path: Path) -> None:
@@ -216,11 +220,12 @@ def _belongs_to_encoder(path: Path, name: re.Match[str]) -> bool:
 def copy_all(old_dir: Path, new_dir: Path, copied: list[Path]) -> None:
     """Copy the recordings kept beside one history folder to another; caller MUST hold ``lock``.
 
-    Adds each file it made to ``copied``, so a caller whose move fails can discard them.
+    Adds each file it made to ``copied``, so a caller whose move fails can discard them. Files of
+    a delete that was cut short go too, since only the next launch can tell if they must return.
     """
     for source, name in _files(old_dir / RECORDINGS_DIRNAME):
         target = new_dir / RECORDINGS_DIRNAME / source.name
-        if name["unfinished"] or name["deleted"] or target.exists():
+        if name["unfinished"] or target.exists():
             continue
         target.parent.mkdir(exist_ok=True)
         _copy_whole(source, target)
