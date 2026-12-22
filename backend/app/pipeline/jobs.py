@@ -4,8 +4,8 @@ A file or meeting job never touches the clipboard and goes in pieces, each held 
 dictation is being processed. Progress counts finished pieces, plus an estimate inside the
 current one from this machine's own speed for the routed model. A file or meeting keeps its
 audio until it is saved or removed, so a failed one can be tried again, a file from the piece
-that failed. A dictation that failed keeps its audio for two weeks for the same reason. Jobs
-die with the app.
+that failed; a saved meeting's audio goes to ``recordings``. A dictation that failed keeps its
+audio for two weeks for the same reason. Jobs die with the app.
 """
 
 from __future__ import annotations
@@ -17,9 +17,10 @@ import re
 import shutil
 import sqlite3
 import statistics
+import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,7 +44,7 @@ from app.pipeline.service import process_audio
 from app.stt.base import TranscriptionResult
 from app.stt.config import stt_settings
 from app.stt.local_whisper_cpp_cmd import ModelNotInstalledError
-from app.transcripts import history
+from app.transcripts import history, recordings
 
 log = logging.getLogger(__name__)
 
@@ -295,6 +296,7 @@ class JobQueue:
         self._temp_dir = temp_dir
         self._jobs: dict[str, _Job] = {}
         self._receiving = 0
+        self._stranded: set[Path] = set()
         self._workers: set[asyncio.Task] = set()
         self._turn = asyncio.Lock()
         self.gate = gate
@@ -430,7 +432,38 @@ class JobQueue:
             job.path.name
             for job in self._jobs.values()
             if job.kind == "meeting" and job.stage not in _EXPIRING
-        )
+        ) | frozenset(path.name for path in self._stranded)
+
+    def finish_recordings(self, entry_ids: Iterable[str]) -> None:
+        """Compress the recordings of saved meetings that a past run left as they were."""
+        self._work(self._compress_each(list(entry_ids)), "recordings-unfinished")
+
+    async def _compress_each(self, entry_ids: list[str]) -> None:
+        for entry_id in entry_ids:
+            await self._compress(entry_id)
+
+    @staticmethod
+    async def _compress(entry_id: str) -> None:
+        stopped = threading.Event()
+        try:
+            await asyncio.to_thread(recordings.compress, entry_id, stopped)
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+        except Exception:
+            log.exception("Compressing the recording of %s failed; it stays as it is", entry_id)
+
+    async def _keep_recording(self, entry_id: str, recording: Path) -> None:
+        """Hand a saved meeting's audio over; if it cannot move, keep it where it is."""
+        try:
+            await asyncio.to_thread(recordings.take_over, entry_id, recording)
+        except Exception:
+            log.exception("Keeping the recording %s failed; it stays there", recording)
+            self._stranded.add(recording)
+
+    def _discard_audio(self, job: _Job) -> None:
+        if job.path not in self._stranded:
+            discard_scratch_file(job.path)
 
     def _meeting(self, recording: Path) -> _Job:
         job = _Job(
@@ -443,9 +476,13 @@ class JobQueue:
         return job
 
     def _start(self, job: _Job) -> None:
-        job.task = tasks.spawn_background_task(self._run(job), name=f"job-{job.id}")
-        self._workers.add(job.task)
-        job.task.add_done_callback(self._workers.discard)
+        job.task = self._work(self._run(job), f"job-{job.id}")
+
+    def _work(self, work: Coroutine[None, None, None], name: str) -> asyncio.Task:
+        worker = tasks.spawn_background_task(work, name=name)
+        self._workers.add(worker)
+        worker.add_done_callback(self._workers.discard)
+        return worker
 
     def views(self) -> list[JobView]:
         """Newest first."""
@@ -497,7 +534,7 @@ class JobQueue:
             job.finished_at = self.clock()
             return "cancelled"
         del self._jobs[job_id]
-        discard_scratch_file(job.path)
+        self._discard_audio(job)
         return "dismissed"
 
     def _view(self, job: _Job, now: float) -> JobView:
@@ -577,6 +614,8 @@ class JobQueue:
             elif job.entry_id is None:
                 self._fail(job, self._failed_reason(job))
             else:
+                if meeting:
+                    await self._keep_recording(job.entry_id, job.path)
                 job.stage = "done"
                 job.finished_at = self.clock()
                 self._spawn_indexer()
@@ -587,7 +626,9 @@ class JobQueue:
             self._fail_on(job, failure)
         finally:
             if job.stage in _EXPIRING:
-                discard_scratch_file(job.path)
+                self._discard_audio(job)
+        if meeting and job.entry_id is not None:
+            await self._compress(job.entry_id)
 
     @staticmethod
     def _mode_for(job: _Job) -> ProviderMode:

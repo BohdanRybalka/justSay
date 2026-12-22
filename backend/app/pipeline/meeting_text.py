@@ -13,7 +13,7 @@ import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -29,9 +29,10 @@ from app.pipeline.chunking import (
     transcribe_stretch,
 )
 from app.stt.base import STTProvider, TranscriptionResult
+from app.transcripts.history import MeetingSide, MeetingTurn
 
 LABELS = {MICROPHONE_TRACK: "You", SYSTEM_TRACK: "Others"}
-TRACK_SUFFIXES = {MICROPHONE_TRACK: "you", SYSTEM_TRACK: "others"}
+TRACK_SIDES: dict[int, MeetingSide] = {MICROPHONE_TRACK: "you", SYSTEM_TRACK: "others"}
 WINDOW_SECONDS = 60.0
 FLOAT_SLACK = 1e-6
 TURN_JOIN_GAP_SECONDS = MIN_SILENCE_SECONDS - 2 * SPEECH_PAD_SECONDS - FLOAT_SLACK
@@ -49,6 +50,13 @@ class Spoken:
     end: float
     track: int
     text: str
+
+
+@dataclass
+class MeetingTranscript(TranscriptionResult):
+    """A meeting's text with the turns it was made of, in the order they were spoken."""
+
+    turns: list[MeetingTurn] = field(default_factory=list)
 
 
 class _TurnPacer:
@@ -177,9 +185,8 @@ def _without_echo(yours: list[Spoken], others: list[Spoken]) -> list[Spoken]:
     return kept
 
 
-def _as_text(turns: list[Spoken]) -> str:
-    """``turns`` by start time; labelled lines when both sides spoke, else the words alone."""
-    ordered = sorted(turns, key=lambda turn: (turn.start, turn.track))
+def _as_text(ordered: list[Spoken]) -> str:
+    """Labelled lines when both sides spoke, else the words alone."""
     if len({turn.track for turn in ordered}) < TRACK_COUNT:
         return " ".join(turn.text for turn in ordered)
     lines: list[str] = []
@@ -201,7 +208,7 @@ async def transcribe_meeting(
     no_speech_threshold: float,
     holds_no_speech: Callable[[Path], bool],
     pacer: PiecePacer,
-) -> TranscriptionResult:
+) -> MeetingTranscript:
     """Transcribe the two channels of ``audio_path`` turn by turn and merge them by time.
 
     Scratch files sit beside ``audio_path`` and are removed. With no speech in either
@@ -209,7 +216,7 @@ async def transcribe_meeting(
     """
     tracks = {
         track: audio_path.with_name(f"{audio_path.stem}-{suffix}.wav")
-        for track, suffix in TRACK_SUFFIXES.items()
+        for track, suffix in TRACK_SIDES.items()
     }
     spoken: dict[int, list[Spoken]] = {track: [] for track in tracks}
     heard: Counter[str] = Counter()
@@ -245,10 +252,17 @@ async def transcribe_meeting(
         for mono in tracks.values():
             discard_scratch_file(mono)
 
-    turns = spoken[SYSTEM_TRACK] + _without_echo(spoken[MICROPHONE_TRACK], spoken[SYSTEM_TRACK])
-    return TranscriptionResult(
+    turns = sorted(
+        spoken[SYSTEM_TRACK] + _without_echo(spoken[MICROPHONE_TRACK], spoken[SYSTEM_TRACK]),
+        key=lambda turn: (turn.start, turn.track),
+    )
+    return MeetingTranscript(
         text=_as_text(turns),
         tokens_used=sum(tokens) if tokens else None,
         detected_language=reported_language(language, heard),
         no_speech_prob=None if turns else 1.0,
+        turns=[
+            MeetingTurn(TRACK_SIDES[turn.track], turn.start, turn.end, turn.text)
+            for turn in turns
+        ],
     )

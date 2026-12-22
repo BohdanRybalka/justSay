@@ -8,6 +8,8 @@ written out a second time, so an extension can never be accepted without a
 MIME to serve it.
 """
 
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 from app.core.scratch import discard_scratch_file
@@ -48,6 +50,7 @@ TRUSTED_EXTENSIONS: frozenset[str] = frozenset({".aac"})
 MIN_MAGIC_BYTES: int = 16
 
 DECODE_BLOCK_FRAMES: int = 65536
+OPUS_BIT_RATE = 32_000
 
 
 class UndecodableAudioError(Exception):
@@ -167,13 +170,60 @@ def encode_aac_m4a(path: Path, samples, rate: int) -> None:
         container.mux(stream.encode(None))
 
 
+def encode_opus_channels(
+    source: Path, targets: Sequence[Path], stopped: Callable[[], bool]
+) -> bool:
+    """Write each channel of the WAV ``source`` to its own mono Ogg Opus file in ``targets``.
+
+    ``False`` when ``stopped`` answered true midway; the unfinished files are the caller's then,
+    as they are when it raises. Reads and encodes a second at a time.
+    """
+    import av
+    import soundfile as sf
+
+    with ExitStack() as opened:
+        reader = opened.enter_context(sf.SoundFile(str(source)))
+        if reader.channels != len(targets):
+            raise ValueError(f"{reader.channels} channels for {len(targets)} files")
+        rate = reader.samplerate
+        sinks = []
+        for target in targets:
+            container = opened.enter_context(av.open(str(target), "w", format="ogg"))
+            stream = container.add_stream("libopus", rate=rate, layout="mono")
+            stream.bit_rate = OPUS_BIT_RATE
+            sinks.append((container, stream))
+        position = 0
+        for block in reader.blocks(rate, dtype="int16", always_2d=True):
+            if stopped():
+                return False
+            for channel, (container, stream) in enumerate(sinks):
+                samples = block[:, channel].reshape(1, -1).copy()
+                frame = av.AudioFrame.from_ndarray(samples, format="s16", layout="mono")
+                frame.sample_rate = rate
+                frame.pts = position
+                container.mux(stream.encode(frame))
+            position += len(block)
+        for container, stream in sinks:
+            container.mux(stream.encode(None))
+    return True
+
+
+def decoded_seconds(source: Path) -> float:
+    """The length of ``source`` found by decoding all of it, not by trusting its header."""
+    import av
+
+    with av.open(str(source)) as container:
+        return sum(frame.samples / frame.sample_rate for frame in container.decode(audio=0))
+
+
 def ffmpeg_selftest() -> tuple[bool, str]:
-    """``--selftest-ffmpeg`` backend: an AAC M4A made here decodes to 16 kHz mono. Never raises."""
+    """``--selftest-ffmpeg`` backend: AAC decodes to 16 kHz mono, Opus encodes. Never raises."""
     import tempfile
 
     import numpy as np
     import soundfile as sf
 
+    step = "decoding an AAC M4A"
     try:
         tone = 0.3 * np.sin(2.0 * np.pi * 220.0 * np.arange(44100) / 44100)
         with tempfile.TemporaryDirectory() as probe_dir:
@@ -181,8 +231,14 @@ def ffmpeg_selftest() -> tuple[bool, str]:
             encode_aac_m4a(source, np.vstack([tone, tone]), 44100)
             decode_to_mono_wav(source, target, 16000)
             info = sf.info(str(target))
+            step = "encoding Opus"
+            opus = Path(probe_dir) / "probe.opus"
+            encode_opus_channels(target, [opus], lambda: False)
+            opus_seconds = decoded_seconds(opus)
     except Exception as e:
-        return False, f"decoding an AAC M4A raised: {e}"
+        return False, f"{step} raised: {e}"
     if (info.samplerate, info.channels) != (16000, 1) or abs(info.duration - 1.0) > 0.1:
         return False, f"decoded to {info.samplerate} Hz x {info.channels}, {info.duration:.2f}s"
+    if abs(opus_seconds - info.duration) > 0.1:
+        return False, f"Opus came back as {opus_seconds:.2f}s of {info.duration:.2f}s"
     return True, "ok"

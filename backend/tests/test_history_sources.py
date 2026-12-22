@@ -144,7 +144,7 @@ def test_a_v5_store_keeps_every_row_its_rowid_and_its_embeddings(tmp_path):
     assert after["rowids"] == before["rowids"]
     assert after["embeddings"] == before["embeddings"]
     assert after["vectors"] == before["vectors"] == sorted(before["rowids"].values())
-    assert after["version"] == schema.SCHEMA_VERSION == 6
+    assert after["version"] == schema.SCHEMA_VERSION
     assert after["columns"] == list(schema.ENTRY_COLUMNS)
     entries = history.get_page(limit=10).entries
     assert {e.id: e.text for e in entries} == dict(_V5_ROWS)
@@ -192,7 +192,7 @@ def test_a_v5_store_is_copied_before_the_change_and_the_copy_goes_on_the_next_op
 
     history.bootstrap(tmp_path)
 
-    assert schema.migration_backup_path(db) == backup
+    assert schema.migration_backup_path(db, 5) == backup
     copy = _snapshot(backup)
     assert copy["version"] == 5
     assert copy["rowids"] == _snapshot(db)["rowids"]

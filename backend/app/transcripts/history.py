@@ -16,9 +16,10 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import sqlite_vec
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,6 +30,7 @@ from app.transcripts import schema
 log = logging.getLogger(__name__)
 
 EntrySource = Literal["dictation", "file", "meeting"]
+MeetingSide = Literal["you", "others"]
 
 HISTORY_FILENAME = "history.db"
 STATS_TTL_SECONDS = 5.0
@@ -46,6 +48,15 @@ _derived_generation = 0
 
 _vec_available: bool = False
 _vec_load_warned = False
+
+
+class MeetingTurn(NamedTuple):
+    """What one side of a meeting said without a long pause, by seconds into the recording."""
+
+    side: MeetingSide
+    start_seconds: float
+    end_seconds: float
+    text: str
 
 
 class HistoryEntry(BaseModel):
@@ -277,12 +288,13 @@ def save_entry(
     source: EntrySource = "dictation",
     source_name: str | None = None,
     raw_text: str | None = None,
+    turns: Sequence[MeetingTurn] = (),
 ) -> HistoryEntry:
     """Append a new entry: ``text`` is what the user got, ``raw_text`` the transcript before
     cleanup, ``text`` itself when omitted.
 
     ``source_name`` is stored as its last path component, cut to
-    ``schema.SOURCE_NAME_MAX`` characters; blank is stored as ``None``.
+    ``schema.SOURCE_NAME_MAX`` characters; blank is stored as ``None``. ``turns`` go with it.
     """
     timestamp = datetime.now(timezone.utc).isoformat()
     entry = HistoryEntry(
@@ -322,6 +334,10 @@ def save_entry(
                     "source_name": entry.source_name,
                     "starred": int(entry.starred),
                 },
+            )
+            conn.executemany(
+                "INSERT INTO meeting_turns VALUES (?, ?, ?, ?, ?, ?)",
+                [(entry.id, position, *turn) for position, turn in enumerate(turns)],
             )
             conn.execute("COMMIT")
         except Exception:
@@ -609,6 +625,12 @@ def set_starred(entry_id: str, starred: bool) -> bool:
             conn.execute("ROLLBACK")
             raise
     return found
+
+
+def has_entry(entry_id: str) -> bool:
+    with _lock:
+        row = _ensure_conn_locked().execute("SELECT 1 FROM entries WHERE id = ?", (entry_id,))
+        return row.fetchone() is not None
 
 
 def delete_entry(entry_id: str) -> bool:

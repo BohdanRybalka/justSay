@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
-from app.transcripts import history, schema
+from app.transcripts import history, recordings, schema
 
 log = logging.getLogger(__name__)
 
@@ -57,14 +57,14 @@ def _adopt_existing_store(
 
 
 def relocate(new_dir: Path) -> tuple[RelocateOutcome, str | None]:
-    """Move history.db to ``new_dir``, reporting what it did and why.
+    """Move history.db and the kept recordings to ``new_dir``, reporting what it did and why.
 
-    Holds ``history._lock`` throughout and moves the store only through
+    Holds ``recordings.lock`` and ``history._lock`` throughout and moves the store only through
     ``history.adopt_store_locked``. The source is unlinked only after that
     adoption succeeds, so a failure leaves the rows readable at the source
     (ADR 086).
     """
-    with history._lock:
+    with recordings.lock, history._lock:
         old_dir = history._resolve_output_dir()
         old_path = old_dir / history.HISTORY_FILENAME
 
@@ -92,10 +92,13 @@ def relocate(new_dir: Path) -> tuple[RelocateOutcome, str | None]:
 
         history._close_conn_locked()
         new_conn: sqlite3.Connection | None = None
+        moved: list[Path] = []
         try:
+            recordings.copy_all(old_dir, new_dir, moved)
             shutil.copy2(old_path, new_path)
             if not _verify_db_row_count(old_path, new_path):
                 new_path.unlink(missing_ok=True)
+                recordings.discard(moved)
                 history._reopen_conn_locked(old_dir)
                 return RelocateOutcome.FAILED, "Verification failed: entry count mismatch"
 
@@ -109,6 +112,7 @@ def relocate(new_dir: Path) -> tuple[RelocateOutcome, str | None]:
             if new_conn is not None:
                 history._close_quietly(new_conn)
             new_path.unlink(missing_ok=True)
+            recordings.discard(moved)
             try:
                 history._reopen_conn_locked(old_dir)
             except _ADOPTION_FAILURES:
@@ -117,11 +121,12 @@ def relocate(new_dir: Path) -> tuple[RelocateOutcome, str | None]:
             log.exception("Relocate failed: %s", e)
             return RelocateOutcome.FAILED, f"Move failed: {e}"
 
-        for left_behind in (old_path, schema.migration_backup_path(old_path)):
+        for left_behind in (old_path, *schema.migration_backup_paths(old_path)):
             try:
                 left_behind.unlink(missing_ok=True)
             except OSError as e:
                 log.warning("History moved but %s could not be removed: %s", left_behind, e)
+        recordings.remove_all(old_dir)
         log.info("Relocated history %s → %s", old_path, new_path)
         return RelocateOutcome.MOVED, None
 
@@ -158,6 +163,8 @@ def consolidate_into(source_dir: Path, target_dir: Path) -> tuple[ConsolidateOut
     conn: sqlite3.Connection | None = None
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
+        with recordings.lock:
+            recordings.copy_all(source_dir, target_dir, [])
         conn = history._connect(target_path)
         schema._init_schema(conn)
         conn.execute("ATTACH DATABASE ? AS source", (str(source_path),))
@@ -190,6 +197,10 @@ def consolidate_into(source_dir: Path, target_dir: Path) -> tuple[ConsolidateOut
                 copied,
                 available - already,
             )
+        if conn.execute(
+            "SELECT 1 FROM source.sqlite_master WHERE name = 'meeting_turns'"
+        ).fetchone():
+            conn.execute("INSERT OR IGNORE INTO meeting_turns SELECT * FROM source.meeting_turns")
         conn.execute("COMMIT")
         conn.execute("DETACH DATABASE source")
     except (OSError, sqlite3.Error) as e:
